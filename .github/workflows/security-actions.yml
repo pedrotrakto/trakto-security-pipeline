@@ -1,0 +1,436 @@
+name: Security Actions
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Ação a executar
+        required: true
+        type: choice
+        options:
+          - ignore-finding
+          - create-linear-issue
+          - show-help
+      pr_number:
+        description: Número do PR
+        required: false
+        type: string
+      scanner:
+        description: Scanner (ignore-finding)
+        required: false
+        type: string
+      rule_id:
+        description: ID da regra (ignore-finding)
+        required: false
+        type: string
+      path:
+        description: Caminho do arquivo (ignore-finding)
+        required: false
+        type: string
+      line:
+        description: Linha ou - (ignore-finding)
+        required: false
+        type: string
+      reason:
+        description: Motivo da supressão (ignore-finding)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+jobs:
+  handle-comment:
+    name: Handle security command
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/security-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Parse command
+        id: parse
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.comment.body.trim();
+            const [command, ...args] = body.split(/\s+/);
+            core.setOutput('command', command);
+            core.setOutput('args', JSON.stringify(args));
+
+      - name: Check write permission
+        if: steps.parse.outputs.command == '/security-ignore'
+        id: auth
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: permission } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              username: context.payload.comment.user.login,
+            });
+            const allowed = ['admin', 'write', 'maintain'].includes(permission.permission);
+            core.setOutput('allowed', allowed ? 'true' : 'false');
+            if (!allowed) {
+              core.setFailed('Apenas colaboradores com permissão de escrita podem ignorar achados.');
+            }
+
+      - name: Get PR metadata
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            core.setOutput('head_ref', pr.head.ref);
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('pr_url', pr.html_url);
+            core.setOutput('pr_title', pr.title.replace(/'/g, ''));
+
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.head_ref }}
+          fetch-depth: 0
+
+      - name: Install Python deps
+        if: steps.parse.outputs.command == '/security-ignore'
+        run: pip install pyyaml
+
+      - name: Ignore finding
+        if: steps.parse.outputs.command == '/security-ignore' && steps.auth.outputs.allowed == 'true'
+        env:
+          PYTHONPATH: .github/scripts
+          SECURITY_SUPPRESSION_AUTHOR: ${{ github.event.comment.user.login }}
+          SECURITY_PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: python3 .github/scripts/security_suppressions.py add-from-comment
+
+      - name: Commit suppression
+        if: steps.parse.outputs.command == '/security-ignore' && steps.auth.outputs.allowed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/security-suppressions.yml
+          if git diff --cached --quiet; then
+            echo "Nada para commitar."
+            exit 0
+          fi
+          git commit -m "security: add suppression from PR #${{ github.event.issue.number }}"
+          git push origin HEAD:${{ steps.pr.outputs.head_ref }}
+
+      - name: Re-run security scan
+        if: >-
+          steps.parse.outputs.command == '/security-ignore' &&
+          steps.auth.outputs.allowed == 'true' &&
+          success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'security.yml',
+              ref: '${{ steps.pr.outputs.head_ref }}',
+            });
+
+      - name: Create Linear issue
+        if: steps.parse.outputs.command == '/security-linear'
+        id: linear
+        uses: actions/github-script@v7
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINEAR_TEAM_ID: ${{ secrets.LINEAR_TEAM_ID }}
+        with:
+          script: |
+            const apiKey = process.env.LINEAR_API_KEY;
+            const teamId = process.env.LINEAR_TEAM_ID;
+            if (!apiKey || !teamId) {
+              core.setFailed('Configure LINEAR_API_KEY e LINEAR_TEAM_ID nos secrets do repositório.');
+              return;
+            }
+
+            const prNumber = context.issue.number;
+            const prUrl = '${{ steps.pr.outputs.pr_url }}';
+            const headRef = '${{ steps.pr.outputs.head_ref }}';
+            const prTitle = '${{ steps.pr.outputs.pr_title }}';
+
+            let latestRunUrl = '';
+            try {
+              const { data: runs } = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: 'security.yml',
+                branch: headRef,
+                per_page: 1,
+              });
+              const run = runs.workflow_runs?.[0];
+              if (run) {
+                latestRunUrl = run.html_url;
+              }
+            } catch (error) {
+              core.warning(`Não foi possível buscar o último scan: ${error.message}`);
+            }
+
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const title = `[Security] PR #${prNumber} — ${prTitle}`;
+            const description = [
+              `## Security scan`,
+              ``,
+              `**PR:** ${prUrl}`,
+              `**Branch:** \`${headRef}\``,
+              `**Disparado por:** @${context.payload.comment.user.login}`,
+              ``,
+              latestRunUrl ? `**Último scan:** ${latestRunUrl}` : '',
+              ``,
+              `### Próximos passos`,
+              `- Revisar achados no summary do Security Pipeline`,
+              `- Corrigir ou suprimir com \`/security-ignore\``,
+              ``,
+              `[Workflow Security Actions](${runUrl})`,
+            ].filter(Boolean).join('\n');
+
+            const query = `
+              mutation IssueCreate($title: String!, $description: String!, $teamId: String!) {
+                issueCreate(input: { title: $title, description: $description, teamId: $teamId }) {
+                  success
+                  issue { identifier url }
+                }
+              }
+            `;
+
+            const response = await fetch('https://api.linear.app/graphql', {
+              method: 'POST',
+              headers: {
+                'Authorization': apiKey,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                query,
+                variables: { title, description, teamId },
+              }),
+            });
+
+            const payload = await response.json();
+            const created = payload?.data?.issueCreate;
+            if (!created?.success) {
+              core.setFailed(`Linear API error: ${JSON.stringify(payload)}`);
+              return;
+            }
+
+            core.setOutput('issue_url', created.issue.url);
+            core.setOutput('issue_id', created.issue.identifier);
+
+      - name: Reply on PR
+        if: always() && steps.parse.outputs.command != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const command = '${{ steps.parse.outputs.command }}';
+            let body = '';
+
+            if (command === '/security-ignore') {
+              if ('${{ steps.auth.outputs.allowed }}' === 'false') {
+                body = '❌ Você não tem permissão para ignorar achados. Peça a um maintainer.';
+              } else if ('${{ job.status }}' === 'failure') {
+                body = [
+                  '❌ Não consegui registrar a exceção.',
+                  '',
+                  'Verifique:',
+                  '- Motivo com **mínimo 15 caracteres**',
+                  '- Scanner válido (`semgrep`, `bandit`, `eslint`, etc.)',
+                  '- **Gitleaks não pode ser ignorado** — remova o segredo',
+                  '- Campos copiados do botão **Ignorar** do relatório',
+                ].join('\n');
+              } else {
+                body = [
+                  '✅ Exceção registrada em `.github/security-suppressions.yml`.',
+                  'O Security Pipeline foi reexecutado nesta branch.',
+                  '',
+                  '⚠️ O merge ainda exige **aprovação de CODEOWNER** no diff desta exceção.',
+                ].join('\n');
+              }
+            } else if (command === '/security-linear') {
+              const issueUrl = '${{ steps.linear.outputs.issue_url }}';
+              const issueId = '${{ steps.linear.outputs.issue_id }}';
+              if (issueUrl) {
+                body = `✅ Issue criada no Linear: [${issueId}](${issueUrl})`;
+              } else {
+                body = '❌ Não foi possível criar a issue no Linear. Verifique os secrets `LINEAR_API_KEY` e `LINEAR_TEAM_ID`.';
+              }
+            } else {
+              body = [
+                'Comandos disponíveis:',
+                '- `/security-ignore <scanner> <regra> <arquivo> <linha> <motivo>`',
+                '- `/security-linear`',
+              ].join('\n');
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+  dispatch:
+    name: Manual security action
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve PR branch
+        if: inputs.action == 'ignore-finding' && inputs.pr_number != ''
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = Number('${{ inputs.pr_number }}');
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            core.setOutput('head_ref', pr.head.ref);
+
+      - name: Checkout PR branch
+        if: inputs.action == 'ignore-finding' && inputs.pr_number != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.head_ref }}
+          fetch-depth: 0
+
+      - name: Checkout repository
+        if: inputs.action != 'ignore-finding' || inputs.pr_number == ''
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Python deps
+        run: pip install pyyaml
+
+      - name: Show help
+        if: inputs.action == 'show-help'
+        env:
+          PYTHONPATH: .github/scripts
+        run: python3 .github/scripts/security_suppressions.py actions-markdown
+
+      - name: Ignore finding (manual)
+        if: inputs.action == 'ignore-finding'
+        env:
+          PYTHONPATH: .github/scripts
+          SECURITY_SUPPRESSION_AUTHOR: ${{ github.actor }}
+        run: |
+          python3 .github/scripts/security_suppressions.py add \
+            "${{ inputs.scanner }}" \
+            "${{ inputs.rule_id }}" \
+            "${{ inputs.path }}" \
+            "${{ inputs.line }}" \
+            "${{ inputs.reason }}"
+
+      - name: Commit suppression (manual)
+        if: inputs.action == 'ignore-finding'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/security-suppressions.yml
+          if git diff --cached --quiet; then
+            echo "Nada para commitar."
+            exit 0
+          fi
+          git commit -m "security: add suppression via Security Actions"
+          if [ -n "${{ inputs.pr_number }}" ] && [ -n "${{ steps.pr.outputs.head_ref }}" ]; then
+            git push origin HEAD:${{ steps.pr.outputs.head_ref }}
+          else
+            git push
+          fi
+
+      - name: Re-run security scan (manual ignore)
+        if: inputs.action == 'ignore-finding' && inputs.pr_number != '' && success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number('${{ inputs.pr_number }}'),
+            });
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'security.yml',
+              ref: pr.head.ref,
+            });
+
+      - name: Create Linear issue (manual)
+        if: inputs.action == 'create-linear-issue' && inputs.pr_number != ''
+        uses: actions/github-script@v7
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINEAR_TEAM_ID: ${{ secrets.LINEAR_TEAM_ID }}
+        with:
+          script: |
+            const apiKey = process.env.LINEAR_API_KEY;
+            const teamId = process.env.LINEAR_TEAM_ID;
+            const prNumber = Number('${{ inputs.pr_number }}');
+            if (!apiKey || !teamId) {
+              core.setFailed('Configure LINEAR_API_KEY e LINEAR_TEAM_ID.');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+
+            const title = `[Security] PR #${prNumber} — ${pr.title}`;
+            const description = [
+              `PR: ${pr.html_url}`,
+              `Branch: ${pr.head.ref}`,
+              `Criado manualmente via Security Actions.`,
+            ].join('\n');
+
+            const query = `
+              mutation IssueCreate($title: String!, $description: String!, $teamId: String!) {
+                issueCreate(input: { title: $title, description: $description, teamId: $teamId }) {
+                  success
+                  issue { identifier url }
+                }
+              }
+            `;
+
+            const response = await fetch('https://api.linear.app/graphql', {
+              method: 'POST',
+              headers: {
+                'Authorization': apiKey,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                query,
+                variables: { title, description, teamId },
+              }),
+            });
+
+            const payload = await response.json();
+            const created = payload?.data?.issueCreate;
+            if (!created?.success) {
+              core.setFailed(`Linear API error: ${JSON.stringify(payload)}`);
+              return;
+            }
+
+            console.log(`Linear issue: ${created.issue.identifier} — ${created.issue.url}`);
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: `✅ Issue criada no Linear: [${created.issue.identifier}](${created.issue.url})`,
+            });

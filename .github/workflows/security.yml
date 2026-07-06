@@ -1,0 +1,347 @@
+name: Security Pipeline
+
+on:
+  push:
+    branches: [main, master, staging]
+  pull_request:
+    branches: [main, master, staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+jobs:
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install security tools
+        run: |
+          mkdir -p reports
+          pip install semgrep bandit pyyaml
+          npm install --prefix .github/eslint-tools \
+            eslint@9 \
+            eslint-plugin-security@3 \
+            @typescript-eslint/parser@8
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          curl -sSL -o /usr/local/bin/hadolint \
+            https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
+          chmod +x /usr/local/bin/hadolint
+          curl -sSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+            | sh -s -- -b /usr/local/bin
+
+      - name: Detect scan targets
+        id: targets
+        run: |
+          set -euo pipefail
+          npm_prefix=""
+          for candidate in . editor frontend web app client packages/ui; do
+            if [ -f "${candidate}/package.json" ]; then
+              npm_prefix="${candidate}"
+              break
+            fi
+          done
+          echo "npm_prefix=${npm_prefix}" >> "$GITHUB_OUTPUT"
+
+          dockerfiles="$(find . -name Dockerfile -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | head -20 || true)"
+          if [ -n "$dockerfiles" ]; then
+            printf '%s\n' "$dockerfiles" > reports/dockerfiles.txt
+            echo "has_dockerfile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_dockerfile=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          py_count="$(find . -name '*.py' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | head -1 | wc -l | tr -d ' ')"
+          if [ "$py_count" != "0" ]; then
+            echo "has_python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_python=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          ts_count="$(find . \( -name '*.ts' -o -name '*.tsx' \) -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | head -1 | wc -l | tr -d ' ')"
+          if [ "$ts_count" != "0" ]; then
+            echo "has_typescript=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_typescript=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Semgrep SAST
+        id: semgrep
+        continue-on-error: true
+        env:
+          SEMGREP_RULES: >-
+            auto
+            p/security-audit
+            p/owasp-top-ten
+            p/cwe-top-25
+            p/secrets
+            p/ci
+            p/python
+            p/javascript
+            p/typescript
+            p/java
+            p/golang
+            p/ruby
+            p/php
+            p/csharp
+            p/rust
+            p/kotlin
+            p/swift
+            p/scala
+            p/react
+            p/nextjs
+            p/nestjs
+            p/expressjs
+            p/django
+            p/fastapi
+            p/flask
+            p/terraform
+            p/docker
+            p/kubernetes
+            p/github-actions
+            r/python.lang.security.audit
+            r/javascript.lang.security.audit
+            r/typescript.lang.security.audit
+            r/java.lang.security.audit
+            r/go.lang.security.audit
+            r/ruby.lang.security.audit
+            r/php.lang.security.audit
+            r/dockerfile
+        run: semgrep scan --json --output reports/semgrep.json --error .
+
+      - name: Format Semgrep findings
+        if: always()
+        env:
+          PYTHONPATH: .github/scripts
+          SEMGREP_REPORT: reports/semgrep.json
+          SEMGREP_DETAILS_OUT: reports/semgrep-details.md
+          GITHUB_EVENT_PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/semgrep_report.py
+
+      - name: Gitleaks (secrets)
+        id: gitleaks
+        continue-on-error: true
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Gitleaks JSON report
+        if: always()
+        run: |
+          gitleaks detect \
+            --source . \
+            --report-format json \
+            --report-path reports/gitleaks.json \
+            --redact || true
+
+      - name: Trivy filesystem scan
+        id: trivy
+        continue-on-error: true
+        run: |
+          trivy fs . \
+            --scanners vuln,secret,misconfig \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --format json \
+            --output reports/trivy-fs.json
+          echo '[]' > reports/trivy-dockerfile.json
+          if [ "${{ steps.targets.outputs.has_dockerfile }}" = "true" ] && [ -f reports/dockerfiles.txt ]; then
+            idx=0
+            while IFS= read -r dockerfile; do
+              [ -n "$dockerfile" ] || continue
+              trivy config "$dockerfile" \
+                --severity CRITICAL,HIGH,MEDIUM \
+                --format json \
+                --output "reports/trivy-dockerfile-${idx}.json" || true
+              idx=$((idx + 1))
+            done < reports/dockerfiles.txt
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          merged = []
+          for path in sorted(Path("reports").glob("trivy-dockerfile-*.json")):
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  merged.extend(data if isinstance(data, list) else [data])
+              except Exception:
+                  pass
+          Path("reports/trivy-dockerfile.json").write_text(
+              json.dumps(merged), encoding="utf-8"
+          )
+          PY
+          fi
+
+      - name: Bandit (Python)
+        id: bandit
+        if: steps.targets.outputs.has_python == 'true'
+        continue-on-error: true
+        run: |
+          bandit -r . \
+            -x ./node_modules,./.github/eslint-tools,./venv,./.venv \
+            -ll -ii -f json -o reports/bandit.json
+
+      - name: Bandit skipped
+        if: steps.targets.outputs.has_python != 'true'
+        run: echo '{"results":[]}' > reports/bandit.json
+
+      - name: npm audit
+        id: npm-audit
+        continue-on-error: true
+        run: |
+          prefix="${{ steps.targets.outputs.npm_prefix }}"
+          if [ -n "$prefix" ] && [ -f "${prefix}/package-lock.json" ]; then
+            npm audit --prefix "$prefix" --package-lock-only --audit-level=high --json > reports/npm-audit.json
+          elif [ -n "$prefix" ] && [ -f "${prefix}/package.json" ]; then
+            echo '{"metadata":{"vulnerabilities":{"high":0,"critical":0,"moderate":0,"low":0,"info":0}},"vulnerabilities":{}}' > reports/npm-audit.json
+            echo "::warning::${prefix}/package-lock.json ausente. npm audit ignorado."
+          else
+            echo '{"metadata":{"vulnerabilities":{"high":0,"critical":0,"moderate":0,"low":0,"info":0}},"vulnerabilities":{}}' > reports/npm-audit.json
+            echo "::notice::Nenhum package.json encontrado. npm audit ignorado."
+          fi
+
+      - name: Hadolint (Dockerfile)
+        id: hadolint
+        if: steps.targets.outputs.has_dockerfile == 'true'
+        continue-on-error: true
+        run: |
+          : > reports/hadolint.json
+          first=true
+          while IFS= read -r dockerfile; do
+            [ -n "$dockerfile" ] || continue
+            hadolint -f json "$dockerfile" > reports/hadolint-part.json || true
+            if [ -s reports/hadolint-part.json ]; then
+              if [ "$first" = true ]; then
+                cp reports/hadolint-part.json reports/hadolint.json
+                first=false
+              else
+                python3 - <<'PY'
+          import json
+          from pathlib import Path
+          base = json.loads(Path("reports/hadolint.json").read_text(encoding="utf-8") or "[]")
+          part = json.loads(Path("reports/hadolint-part.json").read_text(encoding="utf-8") or "[]")
+          if not isinstance(base, list):
+              base = [base]
+          if not isinstance(part, list):
+              part = [part]
+          Path("reports/hadolint.json").write_text(
+              json.dumps(base + part), encoding="utf-8"
+          )
+          PY
+              fi
+            fi
+          done < reports/dockerfiles.txt
+          [ -s reports/hadolint.json ] || echo '[]' > reports/hadolint.json
+
+      - name: Hadolint skipped
+        if: steps.targets.outputs.has_dockerfile != 'true'
+        run: echo '[]' > reports/hadolint.json
+
+      - name: ESLint security (TypeScript)
+        id: eslint-security
+        if: steps.targets.outputs.has_typescript == 'true'
+        continue-on-error: true
+        run: |
+          .github/eslint-tools/node_modules/.bin/eslint \
+            -c .github/eslint.security.config.cjs \
+            . \
+            -f json \
+            -o reports/eslint-security.json \
+            --no-error-on-unmatched-pattern \
+            --max-warnings 0
+
+      - name: ESLint skipped
+        if: steps.targets.outputs.has_typescript != 'true'
+        run: echo '[]' > reports/eslint-security.json
+
+      - name: Generate security summary
+        if: always()
+        env:
+          PYTHONPATH: .github/scripts
+          SEMGREP_MAX_FINDINGS: "40"
+          GITHUB_EVENT_PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          JOB_RESULTS_JSON: >-
+            {
+              "semgrep":{"result":"${{ steps.semgrep.outcome }}"},
+              "gitleaks":{"result":"${{ steps.gitleaks.outcome }}"},
+              "trivy":{"result":"${{ steps.trivy.outcome }}"},
+              "bandit":{"result":"${{ steps.bandit.outcome }}"},
+              "npm-audit":{"result":"${{ steps.npm-audit.outcome }}"},
+              "hadolint":{"result":"${{ steps.hadolint.outcome }}"},
+              "eslint-security":{"result":"${{ steps.eslint-security.outcome }}"}
+            }
+        run: python3 .github/scripts/security-summary.py
+
+      - name: Post summary comment on Pull Request
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- security-scan-summary -->';
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const summary = fs.readFileSync('reports/summary.md', 'utf8');
+            const body = `${marker}\n${summary}\n\n[Open workflow run in GitHub Actions](${runUrl})`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+            });
+
+            const existing = comments.find((comment) => comment.body?.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                body,
+              });
+            }
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: reports/
+          if-no-files-found: warn
+
+      - name: Enforce security policy
+        if: always()
+        env:
+          PYTHONPATH: .github/scripts
+          JOB_RESULTS_JSON: >-
+            {
+              "semgrep":{"result":"${{ steps.semgrep.outcome }}"},
+              "gitleaks":{"result":"${{ steps.gitleaks.outcome }}"},
+              "trivy":{"result":"${{ steps.trivy.outcome }}"},
+              "bandit":{"result":"${{ steps.bandit.outcome }}"},
+              "npm-audit":{"result":"${{ steps.npm-audit.outcome }}"},
+              "hadolint":{"result":"${{ steps.hadolint.outcome }}"},
+              "eslint-security":{"result":"${{ steps.eslint-security.outcome }}"}
+            }
+        run: python3 .github/scripts/security_suppressions.py enforce

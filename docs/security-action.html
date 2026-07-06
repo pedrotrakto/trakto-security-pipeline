@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Security action</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    body {
+      margin: 0;
+      background: #0d1117;
+      color: #e6edf3;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .card {
+      width: min(640px, 100%);
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+    h1 { margin: 0 0 8px; font-size: 1.35rem; }
+    p { color: #8b949e; line-height: 1.5; }
+    .meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; }
+    label { display: block; margin: 16px 0 8px; font-weight: 600; }
+    input, textarea {
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      background: #0d1117;
+      color: #e6edf3;
+      padding: 10px 12px;
+      font: inherit;
+    }
+    textarea { min-height: 88px; resize: vertical; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+    .btn {
+      appearance: none;
+      border: 0;
+      border-radius: 8px;
+      padding: 12px 16px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-primary { background: #238636; color: #fff; }
+    .btn-secondary { background: #5e6ad2; color: #fff; }
+    .btn-muted { background: #21262d; color: #e6edf3; border: 1px solid #30363d; }
+    .status {
+      margin-top: 16px;
+      padding: 12px;
+      border-radius: 8px;
+      background: #12261e;
+      border: 1px solid #238636;
+      display: none;
+    }
+    code {
+      display: block;
+      margin-top: 8px;
+      padding: 10px;
+      border-radius: 8px;
+      background: #0d1117;
+      border: 1px solid #30363d;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1 id="title">Security action</h1>
+    <p id="subtitle">Carregando…</p>
+    <div class="meta" id="meta"></div>
+
+    <label for="reason">Motivo da exceção (mín. 15 caracteres)</label>
+    <input id="reason" value="falso positivo aprovado pelo time" minlength="15" required />
+
+    <div class="actions">
+      <button class="btn btn-primary" id="ignore-btn" type="button">🔕 Ignorar nos próximos scans</button>
+      <a class="btn btn-secondary" id="linear-btn" href="#" target="_blank" rel="noopener">📋 Abrir no Linear</a>
+      <a class="btn btn-muted" id="pr-btn" href="#" target="_blank" rel="noopener">↩ Voltar ao PR</a>
+    </div>
+
+    <div class="status" id="status"></div>
+    <code id="command"></code>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const action = params.get("action") || "ignore";
+    const scanner = params.get("scanner") || "semgrep";
+    const ruleId = params.get("rule_id") || "";
+    const path = params.get("path") || "";
+    const line = params.get("line") || "-";
+    const pr = params.get("pr") || "";
+    const repo = params.get("repo") || "pedrotrakto/teste-security";
+    const message = params.get("message") || "";
+    const server = "https://github.com";
+
+    const reasonInput = document.getElementById("reason");
+    if (params.get("reason")) {
+      reasonInput.value = params.get("reason");
+    }
+
+    function buildIgnoreCommand() {
+      const reason = reasonInput.value.trim() || "aceito pelo time";
+      return `/security-ignore ${scanner} ${ruleId} ${path} ${line} ${reason}`;
+    }
+
+    function buildLinearUrl() {
+      const title = encodeURIComponent(`[Security] ${scanner}: ${ruleId} — ${path}:${line}`);
+      const description = encodeURIComponent(
+        [
+          `Scanner: ${scanner}`,
+          `Regra: ${ruleId}`,
+          `Arquivo: ${path}:${line}`,
+          "",
+          message,
+          "",
+          `Comando ignore: ${buildIgnoreCommand()}`,
+        ].join("\n")
+      );
+      const prLink = pr ? encodeURIComponent(`${server}/${repo}/pull/${pr}|PR #${pr}`) : "";
+      const fileLink = encodeURIComponent(`${server}/${repo}/blob/staging/${path}|${path}`);
+      const links = [prLink, fileLink].filter(Boolean).join(",");
+      const linksParam = links ? `&links=${links}` : "";
+      return `https://linear.new?title=${title}&description=${description}${linksParam}`;
+    }
+
+    function buildCommentUrl() {
+      const body = encodeURIComponent(buildIgnoreCommand());
+      if (pr) {
+        return `${server}/${repo}/issues/${pr}?body=${body}`;
+      }
+      return `${server}/${repo}/actions/workflows/security-actions.yml`;
+    }
+
+    document.getElementById("title").textContent =
+      action === "linear" ? "Criar issue no Linear" : "Ignorar achado de segurança";
+    document.getElementById("subtitle").textContent =
+      "A supressão fica em .github/security-suppressions.yml e vale nos próximos scans.";
+    document.getElementById("meta").textContent = `${scanner} · ${ruleId} · ${path}:${line}`;
+
+    const linearBtn = document.getElementById("linear-btn");
+    linearBtn.href = buildLinearUrl();
+
+    const prBtn = document.getElementById("pr-btn");
+    prBtn.href = pr ? `${server}/${repo}/pull/${pr}` : `${server}/${repo}/pulls`;
+    prBtn.textContent = pr ? "↩ Voltar ao PR" : "↩ Ver PRs";
+
+    function refreshCommand() {
+      document.getElementById("command").textContent = buildIgnoreCommand();
+      linearBtn.href = buildLinearUrl();
+    }
+
+    reasonInput.addEventListener("input", refreshCommand);
+    refreshCommand();
+
+    document.getElementById("ignore-btn").addEventListener("click", async () => {
+      const reason = reasonInput.value.trim();
+      if (reason.length < 15) {
+        alert("Descreva o falso positivo com pelo menos 15 caracteres.");
+        return;
+      }
+      const cmd = buildIgnoreCommand();
+      const commentUrl = buildCommentUrl();
+      const status = document.getElementById("status");
+
+      try {
+        await navigator.clipboard.writeText(cmd);
+      } catch (_) {}
+
+      status.style.display = "block";
+      status.innerHTML =
+        "Comando copiado. Abrindo o GitHub para você <strong>enviar o comentário</strong> no PR — isso grava a exceção e dispara um novo scan.";
+
+      window.open(commentUrl, "_blank", "noopener");
+    });
+
+    if (action === "linear") {
+      window.open(buildLinearUrl(), "_blank", "noopener");
+    }
+  </script>
+</body>
+</html>

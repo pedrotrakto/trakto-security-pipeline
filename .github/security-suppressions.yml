@@ -1,0 +1,20 @@
+# Exceções aprovadas para o Security Pipeline.
+#
+# Política:
+#   - Vulnerabilidades ativas SEMPRE bloqueiam o merge.
+#   - Falso positivo: adicione entrada aqui (via botão Ignorar no PR ou PR manual).
+#   - Cada entrada exige motivo (mín. 15 caracteres), autor e data.
+#   - Gitleaks (segredos reais) NÃO pode ser ignorado — remova o segredo do código.
+#   - Mudanças neste arquivo exigem aprovação de CODEOWNER no PR.
+#
+# Campos:
+#   scanner    — semgrep | bandit | eslint | hadolint | trivy | npm
+#   rule_id    — ID da regra (use * para qualquer regra no mesmo arquivo)
+#   path       — caminho relativo no repositório (ex.: editor/src/foo.ts)
+#   line       — (opcional) linha; omita ou use null para o arquivo inteiro
+#   reason     — justificativa obrigatória
+#   created_by — usuário que aprovou
+#   created_at — data ISO
+#   expires_at — (opcional) YYYY-MM-DD; após essa data a exceção deixa de valer
+
+suppress: []

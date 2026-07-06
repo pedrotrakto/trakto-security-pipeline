@@ -1,0 +1,6 @@
+# Mudanças nestes arquivos exigem aprovação antes do merge.
+# Ajuste o time abaixo para o responsável por segurança na Trakto.
+
+.github/security-suppressions.yml @trakto/repo-admins
+.github/workflows/security.yml @trakto/repo-admins
+.github/workflows/security-actions.yml @trakto/repo-admins

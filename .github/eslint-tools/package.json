@@ -1,0 +1,5 @@
+{
+  "name": "security-eslint-tools",
+  "private": true,
+  "description": "Pinned ESLint deps for the security pipeline (installed in CI)."
+}
