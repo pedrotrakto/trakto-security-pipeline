@@ -55,7 +55,7 @@ jobs:
     steps:
       - name: Parse command
         id: parse
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const body = context.payload.comment.body.trim();
@@ -66,7 +66,7 @@ jobs:
       - name: Check write permission
         if: steps.parse.outputs.command == '/security-ignore'
         id: auth
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { data: permission } = await github.rest.repos.getCollaboratorPermissionLevel({
@@ -82,7 +82,7 @@ jobs:
 
       - name: Get PR metadata
         id: pr
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { data: pr } = await github.rest.pulls.get({
@@ -132,7 +132,7 @@ jobs:
           steps.parse.outputs.command == '/security-ignore' &&
           steps.auth.outputs.allowed == 'true' &&
           success()
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.actions.createWorkflowDispatch({
@@ -145,7 +145,7 @@ jobs:
       - name: Create Linear issue
         if: steps.parse.outputs.command == '/security-linear'
         id: linear
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           LINEAR_TEAM_ID: ${{ secrets.LINEAR_TEAM_ID }}
@@ -231,7 +231,7 @@ jobs:
 
       - name: Reply on PR
         if: always() && steps.parse.outputs.command != ''
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const command = '${{ steps.parse.outputs.command }}';
@@ -289,7 +289,7 @@ jobs:
       - name: Resolve PR branch
         if: inputs.action == 'ignore-finding' && inputs.pr_number != ''
         id: pr
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const prNumber = Number('${{ inputs.pr_number }}');
@@ -354,7 +354,7 @@ jobs:
 
       - name: Re-run security scan (manual ignore)
         if: inputs.action == 'ignore-finding' && inputs.pr_number != '' && success()
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { data: pr } = await github.rest.pulls.get({
@@ -371,7 +371,7 @@ jobs:
 
       - name: Create Linear issue (manual)
         if: inputs.action == 'create-linear-issue' && inputs.pr_number != ''
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           LINEAR_TEAM_ID: ${{ secrets.LINEAR_TEAM_ID }}
