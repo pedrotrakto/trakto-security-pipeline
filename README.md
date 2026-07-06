@@ -98,7 +98,7 @@ O pipeline procura `package.json` nestas pastas (na ordem): `.`, `editor`, `fron
 Na raiz de qualquer repositório git:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/trakto/security-pipeline/main/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/pedrotrakto/trakto-security-pipeline/main/install.sh | bash
 ```
 
 Depois:
@@ -116,7 +116,7 @@ O primeiro push para `main`, `master` ou `staging` (ou um PR) dispara o scan aut
 | Variável | Padrão | Uso |
 |----------|--------|-----|
 | `CODEOWNER` | `@trakto/repo-admins` | Time/usuário no `.github/CODEOWNERS` |
-| `PIPELINE_REPO` | `trakto/security-pipeline` | Repo fonte (fork interno) |
+| `PIPELINE_REPO` | `pedrotrakto/trakto-security-pipeline` | Repo fonte (após migração: `trakto/security-pipeline`) |
 | `PIPELINE_REF` | `main` | Branch/tag a instalar |
 
 Exemplo com time customizado:
@@ -322,7 +322,27 @@ docs/
 └── .nojekyll
 ```
 
-Este repositório (`trakto/security-pipeline`) é a **fonte oficial**. Os demais repos recebem uma cópia via `install.sh`.
+Este repositório é a **fonte oficial** do pipeline. Os demais repos recebem uma cópia via `install.sh`.
+
+### Publicar na organização `trakto`
+
+A org Trakto restringe criação de repositórios a administradores (`members_can_create_repositories: false`).  
+Enquanto `trakto/security-pipeline` não existir, use este repo (`pedrotrakto/trakto-security-pipeline`).
+
+**Um admin da org** pode publicar assim:
+
+```bash
+gh repo create trakto/security-pipeline \
+  --private \
+  --description "Pipeline de segurança padronizado (GitHub Actions)"
+
+git clone https://github.com/pedrotrakto/trakto-security-pipeline.git
+cd trakto-security-pipeline
+git remote add trakto https://github.com/trakto/security-pipeline.git
+git push trakto main
+```
+
+Depois, atualize o `install.sh` para apontar para `trakto/security-pipeline` e arquive o repo espelho em `pedrotrakto`.
 
 ---
 
@@ -331,7 +351,7 @@ Este repositório (`trakto/security-pipeline`) é a **fonte oficial**. Os demais
 Para atualizar um repositório que já tem o pipeline:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/trakto/security-pipeline/main/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/pedrotrakto/trakto-security-pipeline/main/install.sh | bash
 git diff .github
 git commit -am "chore: update Security Pipeline"
 git push
