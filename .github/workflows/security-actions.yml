@@ -96,7 +96,7 @@ jobs:
             core.setOutput('pr_title', pr.title.replace(/'/g, ''));
 
       - name: Checkout PR branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.pr.outputs.head_ref }}
           fetch-depth: 0
@@ -302,14 +302,14 @@ jobs:
 
       - name: Checkout PR branch
         if: inputs.action == 'ignore-finding' && inputs.pr_number != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.pr.outputs.head_ref }}
           fetch-depth: 0
 
       - name: Checkout repository
         if: inputs.action != 'ignore-finding' || inputs.pr_number == ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
