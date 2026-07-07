@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Instala o Security Pipeline da Trakto em qualquer repositório.
 #
-#   curl -sSL https://raw.githubusercontent.com/pedrotrakto/trakto-security-pipeline/main/install.sh | bash
+#   curl -sSL https://raw.githubusercontent.com/trakto/trakto-security/main/install.sh | bash
 #
 #   ./install.sh /caminho/do/repo
 #   CODEOWNER=@trakto/repo-admins ./install.sh
 
 set -euo pipefail
 
-PIPELINE_REPO="${PIPELINE_REPO:-pedrotrakto/trakto-security-pipeline}"
+PIPELINE_REPO="${PIPELINE_REPO:-trakto/trakto-security}"
 PIPELINE_REF="${PIPELINE_REF:-main}"
 CODEOWNER="${CODEOWNER:-@trakto/repo-admins}"
 
